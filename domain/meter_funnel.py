@@ -1,6 +1,7 @@
 """Record camera-meter consultation events and serve mature-window conversion estimates."""
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
+from hashlib import blake2b
 from math import sqrt
 
 from domain import calibrations, cameras, forecasts, repair_shops, touchpoints
@@ -8,6 +9,9 @@ from domain.contract import require_int, require_text
 from runtime.errors import BusinessError
 
 EVENT_TYPES = {'impression', 'click', 'reservation'}
+# Two overlapping handover shifts share one callback list; keep their labels stable.
+EARLY_SHIFT = 'early'
+LATE_SHIFT = 'night'
 
 
 def instant(raw):
@@ -39,6 +43,35 @@ def intake(conn, body, role):
     return {'event': event, 'status': 'duplicate' if prior else 'recorded', 'kind': kind, 'source_revision': registration['revision']}
 
 
+def load_journeys(conn, entry, now):
+    """Group every event ever logged against an entry by trace.
+
+    A shift handover may republish the entry under a new revision (the duty
+    signature changes) while the phone number and served camera bodies stay the
+    same. Consultation numbers therefore belong to the entry, not to one of its
+    revisions, so the funnel and callback list read across every revision.
+    """
+    records = conn.execute(
+        'SELECT trace,kind,at FROM consultation_events WHERE entry=? AND at<=? ORDER BY trace,at,event',
+        (entry, now),
+    )
+    journeys = {}
+    for row in records:
+        journey = journeys.setdefault(row['trace'], {event: [] for event in EVENT_TYPES})
+        journey[row['kind']].append(row['at'])
+    return journeys
+
+
+def assign_shift(trace):
+    """Pin one consultation number to exactly one handover shift.
+
+    The digest is derived from the consultation number itself, so both shifts
+    compute the same owner and repeated reads always agree.
+    """
+    digest = blake2b(trace.encode('utf-8'), digest_size=8).digest()
+    return EARLY_SHIFT if int.from_bytes(digest, 'big') % 2 == 0 else LATE_SHIFT
+
+
 @dataclass(frozen=True)
 class Rates:
     shown: int
@@ -47,15 +80,8 @@ class Rates:
     pending: int
 
 
-def rates(conn, source, version, now, window):
-    records = conn.execute(
-        '''SELECT trace,kind,at FROM consultation_events WHERE entry=? AND entry_rev=? AND at<=?
-        ORDER BY trace,at,event''', (source, version, now),
-    )
-    journeys = {}
-    for row in records:
-        journey = journeys.setdefault(row['trace'], {event: [] for event in EVENT_TYPES})
-        journey[row['kind']].append(row['at'])
+def rates(conn, source, now, window):
+    journeys = load_journeys(conn, source, now)
     completed = clicks = reservations = pending = 0
     for stage in journeys.values():
         if not stage['impression']:
@@ -89,7 +115,7 @@ def estimate(conn, body, role):
     shop = repair_shops.read_live(conn, camera['repair_shops_ref'])
     if not point['enabled']:
         return {'status': 'unavailable', 'reason': 'consultation_disabled'}
-    sample = rates(conn, point['ref'], point['revision'], as_of, window_hours * 3600)
+    sample = rates(conn, point['ref'], as_of, window_hours * 3600)
     if not sample.shown:
         return {'status': 'awaiting_maturity', 'pending': sample.pending}
     ctr = (sample.clicked + 1) / (sample.shown + 2)
@@ -102,3 +128,63 @@ def estimate(conn, body, role):
             'ctr': round(ctr, 4), 'cvr': round(cvr, 4),
             'approx_cvr_90': [round(max(0, cvr - 1.645 * spread), 4), round(min(1, cvr + 1.645 * spread), 4)],
             'booking_capacity': shop['slots'], 'placement': 'show' if cvr * ctr * shop['slots'] >= 1 else 'hold'}
+
+
+def resolve_entry(conn, forecast_ref):
+    """Follow the live forecast chain to the enabled consultation entry."""
+    policy = forecasts.read_live(conn, forecast_ref)
+    if policy is None:
+        raise BusinessError('Forecast policy is unavailable', 404, code='forecast_policy_inactive')
+    point = touchpoints.read_live(conn, policy['touchpoints_ref'])
+    if point is None or not point['enabled']:
+        raise BusinessError('Consultation entry is disabled', code='consultation_disabled')
+    return point
+
+
+def callback_roster(conn, entry, now, window):
+    """Return the handover callback list for one consultation entry.
+
+    A consultation number qualifies when the guest read the explanation
+    (impression), clicked through into the consultation, a full window has
+    matured since the first explanation, and no reservation followed the click
+    inside that window. Each qualifying number carries the single shift that
+    owns the one callback call it may receive.
+    """
+    journeys = load_journeys(conn, entry, now)
+    roster = []
+    for trace in sorted(journeys):
+        stage = journeys[trace]
+        if not stage['impression']:
+            continue
+        started = stage['impression'][0]
+        boundary = started + window
+        if boundary > now:
+            continue
+        valid_clicks = [time for time in stage['click'] if started <= time <= boundary]
+        if not valid_clicks:
+            continue
+        booked = any(valid_clicks[0] <= time <= boundary for time in stage['reservation'])
+        if booked:
+            continue
+        roster.append({'trace': trace, 'shift': assign_shift(trace)})
+    return roster
+
+
+def list_callbacks(conn, body, role):
+    ref = require_text(body, 'forecast', limit=80)
+    as_of = instant(require_text(body, 'as_of', limit=30))
+    window_hours = require_int(body, 'window_hours', 1, 168, default=24)
+    if as_of is None:
+        return {'status': 'needs_review', 'reason': 'invalid_as_of'}
+    point = resolve_entry(conn, ref)
+    window = window_hours * 3600
+    roster = callback_roster(conn, point['ref'], as_of, window)
+    return {
+        'status': 'ready',
+        'entry': point['ref'],
+        'entry_revision': point['revision'],
+        'as_of': body['as_of'],
+        'window_hours': window_hours,
+        'count': len(roster),
+        'roster': roster,
+    }

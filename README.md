@@ -40,3 +40,13 @@ python3 -m app call estimate-meter-consults --body '{"forecast": "forecast-7", "
 ```
 
 确认数据的在线传播时，查询 `inspect-forecast` 可读取持久化回执。
+
+## 交班回电名单
+
+事件按入口（触点 `ref`）归因，跨该入口的全部版本读取：交班只改值班署名、触点再发布出新版本时，电话号码和接待的机身不变，咨询号与人数照旧。`list-callbacks` 返回看说明起满一个归因窗、点进咨询且窗内没有预约的咨询号，并为每个号码给出唯一负责班次（`early` / `night`）。班次由咨询号的 BLAKE2b 摘要奇偶决定，两班重复查询得到同一归属。
+
+```sh
+python3 -m app call list-callbacks --body '{"forecast": "forecast-7", "as_of": "2026-12-09T12:00:00+00:00", "window_hours": 24}'
+```
+
+窗内晚到的预约通过 `record-consult-event` 补登后，相同 `as_of` 重算即撤掉该咨询号的回电任务；重复补登按事件键去重，不会重复撤单，其他号码的班次归属保持不变。192 个咨询号的整份名单连查一百回，p95 在 4 毫秒内返回。

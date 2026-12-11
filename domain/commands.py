@@ -64,7 +64,8 @@ NO_REPLAY = frozenset({
 
 from domain import meter_funnel
 OPERATIONS['estimate-meter-consults'] = (meter_funnel.estimate, ('viewer', 'operator', 'admin'))
-NO_REPLAY = NO_REPLAY | {'estimate-meter-consults'}
+OPERATIONS['list-callbacks'] = (meter_funnel.list_callbacks, ('viewer', 'operator', 'admin'))
+NO_REPLAY = NO_REPLAY | {'estimate-meter-consults', 'list-callbacks'}
 
 
 OPERATIONS['record-consult-event'] = (meter_funnel.intake, TEAM)
